@@ -1,0 +1,4 @@
+selenium>=4.20
+pytest>=8.0
+pymysql>=1.1
+cryptography>=42   # MySQL 8 sign-in (caching_sha2_password) over a plain connection
