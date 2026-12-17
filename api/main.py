@@ -12,18 +12,57 @@ Run:
     uvicorn main:app --reload
 Then open http://localhost:8000
 """
+import base64
 import datetime
+import hashlib
+import hmac
 import os
 
 import jwt
 import pymysql
 import pymysql.cursors
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-SECRET = os.getenv("JWT_SECRET", "dev-secret-change-me")
 TOKEN_HOURS = 8
+
+# Passwords: Argon2id (argon2-cffi defaults: 64 MiB, 3 passes, 4 lanes, 16-byte salt).
+PH = PasswordHasher()
+DUMMY_HASH = PH.hash("no-such-user")
+
+
+def spend_argon2_time():
+    """Do one Argon2id check for nothing, so a sign-in that fails early (unknown email,
+    legacy hash) takes as long as one that fails the real check: the response time
+    doesn't reveal which emails have accounts."""
+    try:
+        PH.verify(DUMMY_HASH, "not-the-password")
+    except VerifyMismatchError:
+        pass
+
+
+def _load_signing_key():
+    """Ed25519 key for signing tokens. Set JWT_PRIVATE_KEY_FILE to a PEM file
+    (python ledger_tools.py keygen --out keys/jwt_ed25519); without it the API makes
+    a throwaway key, and tokens stop working when it restarts."""
+    path = os.getenv("JWT_PRIVATE_KEY_FILE")
+    if path:
+        with open(path, "rb") as f:
+            return serialization.load_pem_private_key(f.read(), password=None)
+    return Ed25519PrivateKey.generate()
+
+
+SIGNING_KEY = _load_signing_key()
+PUBLIC_KEY = SIGNING_KEY.public_key()
+_RAW_PUBLIC = PUBLIC_KEY.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+KEY_ID = hashlib.sha256(_RAW_PUBLIC).hexdigest()[:16]
+JWKS = {"keys": [{"kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig", "kid": KEY_ID,
+                  "x": base64.urlsafe_b64encode(_RAW_PUBLIC).rstrip(b"=").decode()}]}
 
 CFG = dict(
     host=os.getenv("DB_HOST", "127.0.0.1"),
@@ -58,7 +97,9 @@ def current_user(authorization: str = Header(None)) -> dict:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Missing token")
     try:
-        return jwt.decode(authorization[7:], SECRET, algorithms=["HS256"])
+        # Only EdDSA is accepted, so "alg": "none" and HS256 tokens forged with the
+        # public key as an HMAC secret are both refused.
+        return jwt.decode(authorization[7:], PUBLIC_KEY, algorithms=["EdDSA"])
     except jwt.PyJWTError:
         raise HTTPException(status_code=401, detail="Invalid or expired token")
 
@@ -90,25 +131,54 @@ class CashIn(BaseModel):
 
 
 # ---------- auth ----------
+def check_password(password: str, stored: str):
+    """Return (ok, new_hash). new_hash is set when the stored hash should be replaced."""
+    if stored and stored.startswith("$argon2"):
+        try:
+            PH.verify(stored, password)
+        except (VerifyMismatchError, VerificationError, InvalidHashError):
+            return False, None
+        return True, (PH.hash(password) if PH.check_needs_rehash(stored) else None)
+    # Legacy unsalted SHA-256 hash from before the upgrade: accept it once, constant-time,
+    # then store an Argon2id hash in its place.
+    legacy = hashlib.sha256(password.encode("utf-8")).hexdigest()
+    if stored and hmac.compare_digest(legacy, stored.lower()):
+        return True, PH.hash(password)
+    spend_argon2_time()
+    return False, None
+
+
 @app.post("/api/login")
 def login(body: LoginIn):
     conn = db()
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT customer_id, full_name FROM customers "
-                "WHERE email=%s AND password_hash=SHA2(%s, 256)",
-                (body.email, body.password))
+                "SELECT customer_id, full_name, password_hash FROM customers WHERE email=%s",
+                (body.email,))
             row = cur.fetchone()
-        if not row:
-            raise HTTPException(status_code=401, detail="Wrong email or password")
-        exp = datetime.datetime.utcnow() + datetime.timedelta(hours=TOKEN_HOURS)
+            if not row:
+                spend_argon2_time()
+                raise HTTPException(status_code=401, detail="Wrong email or password")
+            ok, new_hash = check_password(body.password, row["password_hash"])
+            if not ok:
+                raise HTTPException(status_code=401, detail="Wrong email or password")
+            if new_hash:
+                cur.execute("UPDATE customers SET password_hash=%s WHERE customer_id=%s",
+                            (new_hash, row["customer_id"]))
+        exp = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=TOKEN_HOURS)
         token = jwt.encode(
             {"sub": str(row["customer_id"]), "name": row["full_name"], "exp": exp},
-            SECRET, algorithm="HS256")
+            SIGNING_KEY, algorithm="EdDSA", headers={"kid": KEY_ID})
         return {"token": token, "name": row["full_name"]}
     finally:
         conn.close()
+
+
+@app.get("/api/.well-known/jwks.json")
+def jwks():
+    """Public key for checking tokens, in JWK form (RFC 8037)."""
+    return JWKS
 
 
 # ---------- accounts / portfolio ----------

@@ -2,3 +2,5 @@ fastapi
 uvicorn[standard]
 pymysql
 PyJWT
+argon2-cffi
+cryptography

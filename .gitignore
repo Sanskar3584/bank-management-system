@@ -4,3 +4,8 @@ venv/
 .env
 .pytest_cache/
 tests/e2e/artifacts/
+
+# signing keys (python ledger_tools.py keygen) and the local digest log
+keys/
+*.pem
+ledger_digests.jsonl

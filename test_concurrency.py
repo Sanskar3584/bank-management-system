@@ -110,15 +110,22 @@ def worker_naive(accounts):
         if src_bal < amt:
             continue
         # the race: another thread can update between our read and this write
-        cur.execute("UPDATE accounts SET balance=%s WHERE account_id=%s", (src_bal - amt, src))
-        cur.execute("UPDATE accounts SET balance=%s WHERE account_id=%s", (dst_bal + amt, dst))
-        cur.execute(
-            "INSERT INTO transactions (account_id, txn_type, amount, balance_after, transfer_group, narration) "
-            "VALUES (%s,'TRANSFER_OUT',%s,%s,UUID(),'naive')", (src, amt, src_bal - amt))
-        cur.execute(
-            "INSERT INTO transactions (account_id, txn_type, amount, balance_after, narration) "
-            "VALUES (%s,'TRANSFER_IN',%s,%s,'naive')", (dst, amt, dst_bal + amt))
-        conn.commit()
+        try:
+            cur.execute("UPDATE accounts SET balance=%s WHERE account_id=%s", (src_bal - amt, src))
+            cur.execute("UPDATE accounts SET balance=%s WHERE account_id=%s", (dst_bal + amt, dst))
+            cur.execute(
+                "INSERT INTO transactions (account_id, txn_type, amount, balance_after, transfer_group, narration) "
+                "VALUES (%s,'TRANSFER_OUT',%s,%s,UUID(),'naive')", (src, amt, src_bal - amt))
+            cur.execute(
+                "INSERT INTO transactions (account_id, txn_type, amount, balance_after, narration) "
+                "VALUES (%s,'TRANSFER_IN',%s,%s,'naive')", (dst, amt, dst_bal + amt))
+            conn.commit()
+        except pymysql.MySQLError as e:
+            # two threads updating the same pair of accounts in opposite orders can
+            # deadlock; skip that transfer and carry on (the lost updates are the demo)
+            if (e.args[0] if e.args else None) not in (1213, 1205):
+                raise
+            conn.rollback()
     conn.close()
 
 
