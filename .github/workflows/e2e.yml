@@ -1,4 +1,4 @@
-name: E2E tests
+name: Tests
 
 on:
   push:
@@ -8,8 +8,8 @@ on:
   workflow_dispatch:
 
 jobs:
-  selenium:
-    name: Selenium end-to-end tests
+  tests:
+    name: Ledger, security and Selenium tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -32,6 +32,11 @@ jobs:
       DB_PORT: "3306"
       DB_USER: root
       DB_PASS: rootpass
+      # Ed25519 keys made fresh for every run (see "Make signing keys"); never committed
+      JWT_PRIVATE_KEY_FILE: ${{ github.workspace }}/keys/jwt_ed25519.pem
+      LEDGER_SIGNING_KEY: ${{ github.workspace }}/keys/ledger_ed25519.pem
+      LEDGER_PUBLIC_KEY: ${{ github.workspace }}/keys/ledger_ed25519.pub
+      LEDGER_DIGEST_LOG: ${{ github.workspace }}/ledger_digests.jsonl
 
     steps:
       - uses: actions/checkout@v4
@@ -43,17 +48,30 @@ jobs:
           cache-dependency-path: |
             api/requirements.txt
             tests/e2e/requirements.txt
+            tests/integration/requirements.txt
 
       - name: Install dependencies
-        run: pip install -r api/requirements.txt -r tests/e2e/requirements.txt
+        run: pip install -r api/requirements.txt -r tests/e2e/requirements.txt -r tests/integration/requirements.txt
 
-      - name: Load the schema (tables, triggers, procedures, views)
-        run: mysql -h 127.0.0.1 -uroot -prootpass bankdb < schema.sql
+      - name: Load the schema and the security upgrade
+        run: |
+          mysql -h 127.0.0.1 -uroot -prootpass bankdb < schema.sql
+          mysql -h 127.0.0.1 -uroot -prootpass bankdb < security.sql
+
+      - name: Make signing keys
+        run: |
+          python ledger_tools.py keygen --out keys/ledger_ed25519
+          python ledger_tools.py keygen --out keys/jwt_ed25519
 
       - name: Concurrency invariants (100 threads x 10 transfers)
         run: |
           python test_concurrency.py | tee concurrency.log
           ! grep -q "\[FAIL\]" concurrency.log
+
+      - name: Verify and sign the ledger
+        run: |
+          python ledger_tools.py verify
+          python ledger_tools.py sign
 
       - name: Start the API
         working-directory: api
@@ -65,16 +83,20 @@ jobs:
           done
           echo "The API did not start"; cat ../uvicorn.log; exit 1
 
-      - name: Selenium end-to-end tests
-        run: pytest tests/e2e -v --junitxml=e2e-results.xml
+      - name: Selenium end-to-end and integration tests
+        run: pytest tests -v --junitxml=test-results.xml
+
+      - name: Verify the whole ledger after the tests
+        run: python ledger_tools.py verify
 
       - name: Upload screenshots and logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: e2e-artifacts
+          name: test-artifacts
           path: |
             tests/e2e/artifacts/
             uvicorn.log
             concurrency.log
-            e2e-results.xml
+            test-results.xml
+            ledger_digests.jsonl
